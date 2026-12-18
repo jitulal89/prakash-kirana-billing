@@ -28,8 +28,10 @@ jobs:
           java-version: '17'
 
       # 3. Set up Android SDK
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        - name: Set up Android SDK
+          uses: android-actions/setup-android@v4
+          with:
+             packages: 'platform-tools'
 
       # 4. Install Android Build Tools (includes apksigner)
       - name: Install Android Build Tools
