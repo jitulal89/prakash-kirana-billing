@@ -1,0 +1,131 @@
+
+name: Build SiddhiBill Permanent Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unzip source
+        run: |
+          unzip -o SiddhiBill.zip -d source
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Configure permanent signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIDDHIBILL_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.SIDDHIBILL_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIDDHIBILL_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SIDDHIBILL_KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ secrets.SIDDHIBILL_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+
+          test -n "$KEYSTORE_BASE64"
+          test -n "$STORE_PASSWORD"
+          test -n "$KEY_ALIAS"
+          test -n "$KEY_PASSWORD"
+          test -n "$EXPECTED_CERT"
+
+          mkdir -p "$RUNNER_TEMP/siddhibill-signing"
+
+          echo "$KEYSTORE_BASE64" | base64 --decode \
+            > "$RUNNER_TEMP/siddhibill-signing/release.jks"
+
+          echo "SIDDHIBILL_KEYSTORE_PATH=$RUNNER_TEMP/siddhibill-signing/release.jks" >> "$GITHUB_ENV"
+
+      - name: Locate Android project
+        id: project
+        run: |
+          PROJECT=$(dirname "$(find source -name 'settings.gradle*' | head -1)")
+
+          if [ -z "$PROJECT" ]; then
+            echo "Android project not found"
+            exit 1
+          fi
+
+          echo "dir=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "Project: $PROJECT"
+
+      - name: Verify release configuration
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          grep -q 'applicationId.*com.siddhibill.app' app/build.gradle
+          grep -q 'versionCode' app/build.gradle
+          grep -q 'versionName' app/build.gradle
+          grep -q 'signingConfig.*release' app/build.gradle
+
+      - name: Build signed release APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          SIDDHIBILL_STORE_PASSWORD: ${{ secrets.SIDDHIBILL_STORE_PASSWORD }}
+          SIDDHIBILL_KEY_ALIAS: ${{ secrets.SIDDHIBILL_KEY_ALIAS }}
+          SIDDHIBILL_KEY_PASSWORD: ${{ secrets.SIDDHIBILL_KEY_PASSWORD }}
+        run: |
+          gradle clean :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK signature and identity
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          EXPECTED_CERT: ${{ secrets.SIDDHIBILL_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+
+          if [ -z "$APK" ]; then
+            echo "Release APK not found"
+            exit 1
+          fi
+
+          apksigner verify --verbose --print-certs "$APK"
+
+          ACTUAL_CERT=$(apksigner verify --print-certs "$APK" \
+            | grep 'Signer #1 certificate SHA-256 digest' \
+            | head -1 | awk '{print $NF}' | tr '[:lower:]' '[:upper:]')
+
+          EXPECTED_CERT=$(echo "$EXPECTED_CERT" \
+            | tr -d ':' | tr '[:lower:]' '[:upper:]')
+
+          if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
+            echo "Signing certificate mismatch!"
+            exit 1
+          fi
+
+          echo "Permanent signing certificate verified."
+
+          mkdir -p "$RUNNER_TEMP/siddhibill-release"
+          cp "$APK" "$RUNNER_TEMP/siddhibill-release/SiddhiBill-release.apk"
+
+          sha256sum "$RUNNER_TEMP/siddhibill-release/SiddhiBill-release.apk" \
+            > "$RUNNER_TEMP/siddhibill-release/SHA256SUMS.txt"
+
+      - name: Upload permanent release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SiddhiBill-Permanent-Release
+          path: |
+            ${{ runner.temp }}/siddhibill-release/SiddhiBill-release.apk
+            ${{ runner.temp }}/siddhibill-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 90
+          
