@@ -1,5 +1,5 @@
 
-name: SiddhiBill Release APK
+name: Build Signed Release APK
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout repository
+      # 1. Checkout source ZIP contents
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -28,25 +28,26 @@ jobs:
           java-version: '17'
 
       # 3. Set up Android SDK
+      # v4 does not request the obsolete "tools" package.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
-        with:
-          packages: 'platform-tools'
+          with:
+            packages: 'platform-tools'
 
       # 4. Install Android Build Tools
       - name: Install Android Build Tools
         run: |
-          sdkmanager "build-tools;35.0.0"
+          sdkmanager --install "build-tools;35.0.0"
 
           echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
 
-      # 5. Set up Gradle
+          test -f "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+
+      # 5. Set up Gradle caching
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
 
-      # 6. Configure permanent JKS signing
+      # 6. Decode permanent release keystore
       - name: Configure permanent signing
         env:
           KEYSTORE_BASE64: ${{ secrets.SIDDHIBILL_KEYSTORE_BASE64 }}
@@ -54,6 +55,8 @@ jobs:
           KEY_ALIAS: ${{ secrets.SIDDHIBILL_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.SIDDHIBILL_KEY_PASSWORD }}
         run: |
+          set -e
+
           test -n "$KEYSTORE_BASE64"
           test -n "$STORE_PASSWORD"
           test -n "$KEY_ALIAS"
@@ -69,42 +72,73 @@ jobs:
           echo "SIDDHIBILL_KEYSTORE_PATH=$RUNNER_TEMP/siddhibill-signing/release.jks" \
             >> "$GITHUB_ENV"
 
-      # 7. Validate keystore
+      # 7. Validate permanent keystore
       - name: Validate release keystore
         env:
           STORE_PASSWORD: ${{ secrets.SIDDHIBILL_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.SIDDHIBILL_KEY_ALIAS }}
         run: |
-          keytool -list -v \
+          set -e
+
+          keytool -list \
             -keystore "$SIDDHIBILL_KEYSTORE_PATH" \
             -storepass "$STORE_PASSWORD" \
             -alias "$KEY_ALIAS"
 
-      # 8. Locate Android project
+          echo "Release keystore validated."
+
+      # 8. Find Android project automatically
       - name: Locate Android project
         run: |
-          echo "Repository root: $GITHUB_WORKSPACE"
+          set -e
 
-          if [ ! -f "./gradlew" ]; then
-            echo "gradlew not found in repository root!"
+          echo "Searching repository for Android project..."
+
+          PROJECT_DIR=""
+
+          while IFS= read -r GRADLEW; do
+            CANDIDATE_DIR=$(dirname "$GRADLEW")
+
+            if [ -f "$CANDIDATE_DIR/app/build.gradle" ] || \
+               [ -f "$CANDIDATE_DIR/app/build.gradle.kts" ]; then
+              PROJECT_DIR="$CANDIDATE_DIR"
+              break
+            fi
+          done < <(
+            find . \
+              -type d \( -name .git -o -name .gradle -o -name build \) -prune \
+              -o -type f -name gradlew -print
+          )
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Android project not found."
+            echo "Repository folder structure:"
+            find . -maxdepth 5 -type f | head -250
             exit 1
           fi
 
-          if [ ! -f "./app/build.gradle" ] && \
-             [ ! -f "./app/build.gradle.kts" ]; then
-            echo "App Gradle file not found!"
-            exit 1
-          fi
+          echo "Android project found: $PROJECT_DIR"
 
-          chmod +x ./gradlew
+          echo "ANDROID_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          chmod +x "$PROJECT_DIR/gradlew"
+
+          echo "Gradle wrapper:"
+          ls -l "$PROJECT_DIR/gradlew"
+
+          echo "App Gradle configuration:"
+          ls -l "$PROJECT_DIR/app/build.gradle"* 2>/dev/null || true
 
       # 9. Build signed Release APK
       - name: Build Release APK
+        working-directory: ${{ env.ANDROID_PROJECT_DIR }}
         env:
           SIDDHIBILL_STORE_PASSWORD: ${{ secrets.SIDDHIBILL_STORE_PASSWORD }}
           SIDDHIBILL_KEY_ALIAS: ${{ secrets.SIDDHIBILL_KEY_ALIAS }}
           SIDDHIBILL_KEY_PASSWORD: ${{ secrets.SIDDHIBILL_KEY_PASSWORD }}
         run: |
+          set -e
+
           ./gradlew clean assembleRelease \
             --no-daemon \
             --stacktrace \
@@ -113,51 +147,57 @@ jobs:
             -PSIDDHIBILL_KEY_ALIAS="$SIDDHIBILL_KEY_ALIAS" \
             -PSIDDHIBILL_KEY_PASSWORD="$SIDDHIBILL_KEY_PASSWORD"
 
-      # 10. Verify APK signature
+      # 10. Verify generated APK
       - name: Verify APK signature
+        working-directory: ${{ env.ANDROID_PROJECT_DIR }}
         env:
           EXPECTED_CERT: ${{ secrets.SIDDHIBILL_CERT_SHA256 }}
         run: |
+          set -e
+
           APK=$(find app/build/outputs/apk/release \
             -type f -name "*.apk" | head -1)
 
           if [ -z "$APK" ]; then
-            echo "Release APK not found!"
+            echo "ERROR: Release APK not found!"
             exit 1
           fi
 
-          echo "APK found: $APK"
+          echo "APK: $APK"
 
           apksigner verify --verbose --print-certs "$APK"
 
           ACTUAL_CERT=$(apksigner verify --print-certs "$APK" \
             | grep 'Signer #1 certificate SHA-256 digest' \
             | head -1 | awk '{print $NF}' \
-            | tr '[:lower:]' '[:upper:]')
+            | tr -d ':' | tr '[:lower:]' '[:upper:]')
 
           EXPECTED_CERT=$(echo "$EXPECTED_CERT" \
             | tr -d ':' | tr '[:lower:]' '[:upper:]')
 
           if [ -z "$EXPECTED_CERT" ] || [ -z "$ACTUAL_CERT" ]; then
-            echo "Could not read certificate fingerprint!"
+            echo "ERROR: Certificate fingerprint unavailable!"
             exit 1
           fi
 
           if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
-            echo "Signing certificate mismatch!"
+            echo "ERROR: Signing certificate mismatch!"
             echo "Expected: $EXPECTED_CERT"
             echo "Actual: $ACTUAL_CERT"
             exit 1
           fi
 
-          echo "Permanent signing certificate verified successfully."
+          echo "SUCCESS: Permanent signing certificate verified."
+
+          echo "APK details:"
+          ls -lh "$APK"
 
       # 11. Upload Release APK
-      - name: Upload SiddhiBill APK
+      - name: Upload SiddhiBill Release APK
         uses: actions/upload-artifact@v4
         with:
           name: SiddhiBill-Release-APK
-          path: app/build/outputs/apk/release/*.apk
+          path: ${{ env.ANDROID_PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -167,7 +207,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SiddhiBill-Mapping
-          path: app/build/outputs/mapping/release/
+          path: ${{ env.ANDROID_PROJECT_DIR }}/app/build/outputs/mapping/release/
           if-no-files-found: ignore
           retention-days: 30
-          
