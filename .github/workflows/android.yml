@@ -31,7 +31,7 @@ jobs:
       # v4 does not request the obsolete "tools" package.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
-          with:
+        with:
             packages: 'platform-tools'
 
       # 4. Install Android Build Tools
