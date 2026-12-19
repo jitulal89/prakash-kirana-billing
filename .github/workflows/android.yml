@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout source ZIP contents
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -28,26 +28,52 @@ jobs:
           java-version: '17'
 
       # 3. Set up Android SDK
-      # v4 does not request the obsolete "tools" package.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-            packages: 'platform-tools'
+          packages: 'platform-tools'
 
       # 4. Install Android Build Tools
       - name: Install Android Build Tools
         run: |
+          set -e
+
           sdkmanager --install "build-tools;35.0.0"
 
           echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
 
           test -f "$ANDROID_HOME/build-tools/35.0.0/apksigner"
 
-      # 5. Set up Gradle caching
+      # 5. Set up Gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 6. Decode permanent release keystore
+      # 6. Extract SiddhiBill source ZIP
+      - name: Extract SiddhiBill source
+        run: |
+          set -e
+
+          ZIP_FILE="./Siddhibill.zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "Source ZIP not found: $ZIP_FILE"
+            echo "Available ZIP files:"
+            find . -maxdepth 2 -type f -iname "*.zip"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/siddhibill-source"
+
+          unzip -q "$ZIP_FILE" \
+            -d "$RUNNER_TEMP/siddhibill-source"
+
+          echo "Source ZIP extracted successfully."
+
+          echo "Extracted folder structure:"
+          find "$RUNNER_TEMP/siddhibill-source" \
+            -maxdepth 3 -type f | head -150
+
+      # 7. Configure permanent JKS signing
       - name: Configure permanent signing
         env:
           KEYSTORE_BASE64: ${{ secrets.SIDDHIBILL_KEYSTORE_BASE64 }}
@@ -72,7 +98,7 @@ jobs:
           echo "SIDDHIBILL_KEYSTORE_PATH=$RUNNER_TEMP/siddhibill-signing/release.jks" \
             >> "$GITHUB_ENV"
 
-      # 7. Validate permanent keystore
+      # 8. Validate permanent keystore
       - name: Validate release keystore
         env:
           STORE_PASSWORD: ${{ secrets.SIDDHIBILL_STORE_PASSWORD }}
@@ -85,16 +111,17 @@ jobs:
             -storepass "$STORE_PASSWORD" \
             -alias "$KEY_ALIAS"
 
-          echo "Release keystore validated."
+          echo "Keystore validated successfully."
 
-      # 8. Find Android project automatically
+      # 9. Locate Android project inside extracted ZIP
       - name: Locate Android project
         run: |
           set -e
 
-          echo "Searching repository for Android project..."
-
+          SOURCE_DIR="$RUNNER_TEMP/siddhibill-source"
           PROJECT_DIR=""
+
+          echo "Searching extracted source for Android project..."
 
           while IFS= read -r GRADLEW; do
             CANDIDATE_DIR=$(dirname "$GRADLEW")
@@ -105,15 +132,15 @@ jobs:
               break
             fi
           done < <(
-            find . \
-              -type d \( -name .git -o -name .gradle -o -name build \) -prune \
+            find "$SOURCE_DIR" \
+              -type d \( -name .gradle -o -name build \) -prune \
               -o -type f -name gradlew -print
           )
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: Android project not found."
-            echo "Repository folder structure:"
-            find . -maxdepth 5 -type f | head -250
+            echo "ERROR: Android project not found inside ZIP."
+            echo "Checking extracted files:"
+            find "$SOURCE_DIR" -maxdepth 7 -type f | head -300
             exit 1
           fi
 
@@ -123,13 +150,10 @@ jobs:
 
           chmod +x "$PROJECT_DIR/gradlew"
 
-          echo "Gradle wrapper:"
-          ls -l "$PROJECT_DIR/gradlew"
+          echo "Gradle wrapper found."
+          echo "App Gradle file found."
 
-          echo "App Gradle configuration:"
-          ls -l "$PROJECT_DIR/app/build.gradle"* 2>/dev/null || true
-
-      # 9. Build signed Release APK
+      # 10. Build signed Release APK
       - name: Build Release APK
         working-directory: ${{ env.ANDROID_PROJECT_DIR }}
         env:
@@ -147,7 +171,7 @@ jobs:
             -PSIDDHIBILL_KEY_ALIAS="$SIDDHIBILL_KEY_ALIAS" \
             -PSIDDHIBILL_KEY_PASSWORD="$SIDDHIBILL_KEY_PASSWORD"
 
-      # 10. Verify generated APK
+      # 11. Verify APK signature and certificate
       - name: Verify APK signature
         working-directory: ${{ env.ANDROID_PROJECT_DIR }}
         env:
@@ -159,11 +183,12 @@ jobs:
             -type f -name "*.apk" | head -1)
 
           if [ -z "$APK" ]; then
-            echo "ERROR: Release APK not found!"
+            echo "ERROR: Release APK not found."
+            find app/build/outputs -type f 2>/dev/null || true
             exit 1
           fi
 
-          echo "APK: $APK"
+          echo "APK found: $APK"
 
           apksigner verify --verbose --print-certs "$APK"
 
@@ -176,7 +201,7 @@ jobs:
             | tr -d ':' | tr '[:lower:]' '[:upper:]')
 
           if [ -z "$EXPECTED_CERT" ] || [ -z "$ACTUAL_CERT" ]; then
-            echo "ERROR: Certificate fingerprint unavailable!"
+            echo "ERROR: Certificate fingerprint unavailable."
             exit 1
           fi
 
@@ -187,21 +212,25 @@ jobs:
             exit 1
           fi
 
-          echo "SUCCESS: Permanent signing certificate verified."
+          echo "Permanent signing certificate verified."
 
-          echo "APK details:"
-          ls -lh "$APK"
+          mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
 
-      # 11. Upload Release APK
+          cp "$APK" \
+            "$GITHUB_WORKSPACE/release-artifacts/SiddhiBill-Release.apk"
+
+          echo "Verified APK copied successfully."
+
+      # 12. Upload verified APK
       - name: Upload SiddhiBill Release APK
         uses: actions/upload-artifact@v4
         with:
           name: SiddhiBill-Release-APK
-          path: ${{ env.ANDROID_PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
+          path: release-artifacts/SiddhiBill-Release.apk
           if-no-files-found: error
           retention-days: 30
 
-      # 12. Upload mapping file if available
+      # 13. Upload mapping file if available
       - name: Upload mapping file
         if: always()
         uses: actions/upload-artifact@v4
